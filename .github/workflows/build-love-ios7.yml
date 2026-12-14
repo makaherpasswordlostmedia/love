@@ -1,0 +1,759 @@
+name: Build LOVE 11.5 (iOS 6+/7 armv7)
+# Self-contained: this single file generates everything under ios-legacy/, fetches LOVE 11.5 + its dependencies
+# (SDL2 2.32.10 with the iOS 7 patch, Lua 5.1, FreeType, ogg/vorbis/theora, modplug) and cross-builds an armv7 IPA / .deb.
+# It reuses the cod-ios recipe: Theos LLVM toolchain + iPhoneOS 9.3 SDK on Linux, no Xcode, ldid fake-signing.
+# Drop it into .github/workflows/ of any repo (nothing else from the repo is used).
+#
+# Why 11.5 and not LOVE 12: 12 needs SDL3 (iOS 11+) and OpenGL ES 3.0 shaders only; every armv7 iPhone/iPad (A5/A6)
+# is GLES 2.0 only. 11.5 has the GLES2/ESSL1 path and the LOVE_IOS code, and builds on SDL2, which the cod-ios patch
+# already takes down to iOS 7.
+#
+# On the device: the app lists the *.love files from its Documents folder (iTunes file sharing; on a jailbroken device
+# /var/mobile/Documents) - or set the game_url input to a direct link of a .love file to bake one into the IPA.
+on:
+  workflow_dispatch:
+    inputs:
+      opt:
+        description: "Optimization of the generated code"
+        default: "-O2"
+      game_url:
+        description: "Optional: direct link to a .love file to bundle into the app (empty = none)"
+        default: ""
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+      - name: Host tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y build-essential cmake ninja-build curl zip unzip xz-utils bzip2 git patch python3 dpkg
+      - name: Generate ios-legacy files
+        run: |
+          set -euo pipefail
+          mkdir -p ios-legacy/cmake ios-legacy/patches ios-legacy/src ios-legacy/resources ios-legacy/scripts
+          cat > ios-legacy/CMakeLists.txt <<'EOF_LOVE_0'
+          # LOVE 11.5 - iOS 6+/7 armv7 (32-bit) build. Cross-compiled from Linux with the Theos LLVM toolchain + iPhoneOS 9.3 SDK.
+          #   ios-legacy/scripts/fetch_deps.sh
+          #   cmake -S ios-legacy -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=ios-legacy/cmake/ios-armv7-toolchain.cmake
+          cmake_minimum_required(VERSION 3.20)
+          project(love_ios_legacy C CXX OBJC OBJCXX)
+
+          foreach(L C CXX OBJC OBJCXX)
+            set(CMAKE_${L}_CREATE_STATIC_LIBRARY "<CMAKE_AR> qc <TARGET> <LINK_FLAGS> <OBJECTS>" "<CMAKE_RANLIB> <TARGET>")
+          endforeach()
+
+          set(CMAKE_POSITION_INDEPENDENT_CODE OFF)
+          set(CMAKE_BUILD_TYPE Release CACHE STRING "")
+          set(LOVE_OPT "-O2" CACHE STRING "Optimization flag")
+
+          set(IOS_DIR "${CMAKE_CURRENT_LIST_DIR}")
+          set(TP "${IOS_DIR}/third_party")
+          set(LOVE_DIR "${TP}/love")
+          foreach(d love SDL lua ogg vorbis theora modplug freetype)
+            if(NOT EXISTS "${TP}/${d}")
+              message(FATAL_ERROR "Missing ${TP}/${d}. Run ios-legacy/scripts/fetch_deps.sh first.")
+            endif()
+          endforeach()
+
+          # ---- SDL2: UIKit + OpenGL ES, static. No Metal (A5/A6 and iOS 7 have none). -------------------------------------
+          set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+          set(SDL_STATIC ON  CACHE BOOL "" FORCE)
+          set(SDL_TEST OFF CACHE BOOL "" FORCE)
+          set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+          set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+          set(SDL2_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+          set(SDL_METAL OFF CACHE BOOL "" FORCE)
+          set(SDL_RENDER_METAL OFF CACHE BOOL "" FORCE)
+          set(SDL_VULKAN OFF CACHE BOOL "" FORCE)
+          set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
+          set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
+          set(SDL_AUDIO ON CACHE BOOL "" FORCE)
+          set(SDL_OPENGLES ON CACHE BOOL "" FORCE)
+          add_subdirectory("${TP}/SDL" "${CMAKE_BINARY_DIR}/SDL2" EXCLUDE_FROM_ALL)
+
+          # flags shared by the dependency libraries
+          set(LIB_COMMON -w ${LOVE_OPT} -fno-strict-aliasing)
+          set(CXXSTD $<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-std=gnu++14>)
+
+          # ---- Lua 5.1 (PUC, no JIT: LuaJIT can't be cross-built for armv7 from a 64-bit host and has no JIT on iOS anyway) ----
+          file(GLOB LUA_SRC "${TP}/lua/src/*.c")
+          list(FILTER LUA_SRC EXCLUDE REGEX "/(lua|luac|print)\\.c$")
+          add_library(lua51 STATIC ${LUA_SRC})
+          target_include_directories(lua51 PUBLIC "${TP}/lua/src")
+          target_compile_definitions(lua51 PRIVATE LUA_USE_POSIX)
+          target_compile_options(lua51 PRIVATE ${LIB_COMMON})
+
+          # ---- libogg ------------------------------------------------------------------------------------------------------
+          file(WRITE "${CMAKE_BINARY_DIR}/gen/ogg/ogg/config_types.h"
+          "#ifndef __CONFIG_TYPES_H__\n#define __CONFIG_TYPES_H__\n#include <stdint.h>\n"
+          "typedef int16_t ogg_int16_t;\ntypedef uint16_t ogg_uint16_t;\ntypedef int32_t ogg_int32_t;\n"
+          "typedef uint32_t ogg_uint32_t;\ntypedef int64_t ogg_int64_t;\ntypedef uint64_t ogg_uint64_t;\n#endif\n")
+          add_library(ogg STATIC "${TP}/ogg/src/bitwise.c" "${TP}/ogg/src/framing.c")
+          target_include_directories(ogg PUBLIC "${TP}/ogg/include" "${CMAKE_BINARY_DIR}/gen/ogg")
+          target_compile_options(ogg PRIVATE ${LIB_COMMON})
+
+          # ---- libvorbis (decoder + shared codec code; the encoder front end is not needed) ---------------------------------
+          set(VORBIS_FILES mdct smallft block envelope window lsp lpc analysis synthesis psy info floor1 floor0 res0 mapping0
+                           registry codebook sharedbook lookup bitrate vorbisfile)
+          list(TRANSFORM VORBIS_FILES PREPEND "${TP}/vorbis/lib/")
+          list(TRANSFORM VORBIS_FILES APPEND ".c")
+          add_library(vorbis STATIC ${VORBIS_FILES})
+          target_include_directories(vorbis PUBLIC "${TP}/vorbis/include" PRIVATE "${TP}/vorbis/lib")
+          target_link_libraries(vorbis PUBLIC ogg)
+          target_compile_options(vorbis PRIVATE ${LIB_COMMON})
+
+          # ---- libtheora (decoder only, plain C, no assembly) ----------------------------------------------------------------
+          set(THEORA_FILES apiwrapper bitpack decapiwrapper decinfo decode dequant fragment huffdec idct info internal quant state)
+          list(TRANSFORM THEORA_FILES PREPEND "${TP}/theora/lib/")
+          list(TRANSFORM THEORA_FILES APPEND ".c")
+          add_library(theoradec STATIC ${THEORA_FILES})
+          target_include_directories(theoradec PUBLIC "${TP}/theora/include" PRIVATE "${TP}/theora/lib")
+          target_link_libraries(theoradec PUBLIC ogg)
+          target_compile_options(theoradec PRIVATE ${LIB_COMMON})
+
+          # ---- libmodplug ---------------------------------------------------------------------------------------------------
+          file(GLOB MODPLUG_SRC "${TP}/modplug/src/*.cpp")
+          add_library(modplug STATIC ${MODPLUG_SRC})
+          target_include_directories(modplug PUBLIC "${TP}/modplug/src" "${TP}/modplug/src/libmodplug")
+          target_compile_definitions(modplug PRIVATE MODPLUG_STATIC HAVE_SINF HAVE_SETENV HAVE_SNPRINTF HAVE_STDINT_H HAVE_INTTYPES_H HAVE_STRINGS_H)
+          target_compile_options(modplug PRIVATE ${LIB_COMMON} ${CXXSTD})
+
+          # ---- FreeType 2.13 (hand-picked module set, module list generated by scripts/gen_ftmodule.py) ----------------------
+          set(FT_DIR "${TP}/freetype")
+          find_program(LOVE_HOST_PYTHON NAMES python3 python REQUIRED)
+          execute_process(COMMAND "${LOVE_HOST_PYTHON}" -I "${IOS_DIR}/scripts/gen_ftmodule.py" "${FT_DIR}" "${CMAKE_BINARY_DIR}/gen/ft/ftmodule_love.h"
+                          RESULT_VARIABLE FTM_RES)
+          if(NOT FTM_RES EQUAL 0)
+            message(FATAL_ERROR "gen_ftmodule.py failed")
+          endif()
+          set(FT_SRC
+            base/ftbase base/ftbbox base/ftbitmap base/ftdebug base/ftfstype base/ftgasp base/ftglyph base/ftinit base/ftlcdfil
+            base/ftmm base/ftpatent base/ftstroke base/ftsynth base/ftsystem base/fttype1 base/ftwinfnt base/ftcid base/ftgxval
+            base/ftotval base/ftpfr
+            autofit/autofit cff/cff cid/type1cid pfr/pfr psaux/psaux pshinter/pshinter psnames/psmodule raster/raster sfnt/sfnt
+            smooth/smooth truetype/truetype type1/type1 type42/type42 winfonts/winfnt)
+          list(TRANSFORM FT_SRC PREPEND "${FT_DIR}/src/")
+          list(TRANSFORM FT_SRC APPEND ".c")
+          add_library(ft STATIC ${FT_SRC})
+          target_include_directories(ft PUBLIC "${FT_DIR}/include" PRIVATE "${CMAKE_BINARY_DIR}/gen/ft")
+          target_compile_definitions(ft PRIVATE FT2_BUILD_LIBRARY "FT_CONFIG_MODULES_H=<ftmodule_love.h>")
+          target_compile_options(ft PRIVATE ${LIB_COMMON})
+
+          # ---- LOVE itself --------------------------------------------------------------------------------------------------
+          execute_process(COMMAND "${LOVE_HOST_PYTHON}" -I "${IOS_DIR}/scripts/gen_sources.py" "${LOVE_DIR}" "${CMAKE_BINARY_DIR}/love_sources.cmake"
+                          RESULT_VARIABLE GS_RES OUTPUT_VARIABLE GS_OUT ERROR_VARIABLE GS_ERR)
+          message(STATUS "${GS_OUT}${GS_ERR}")
+          if(NOT GS_RES EQUAL 0)
+            message(FATAL_ERROR "gen_sources.py failed")
+          endif()
+          include("${CMAKE_BINARY_DIR}/love_sources.cmake")
+
+          set(LOVE_INCLUDES "${LOVE_DIR}/src" "${LOVE_DIR}/src/libraries" "${LOVE_DIR}/src/modules"
+              "${TP}/SDL/include" "${TP}/SDL/include/SDL2")
+          set(LOVE_DEFS LOVE_NOMPG123 LOVE_APPLE_USE_FRAMEWORKS HAS_SOCKLEN_T STBI_NO_THREAD_LOCALS)
+
+          # third-party code that lives inside the LOVE tree (box2d, glslang, enet, luasocket, physfs, lodepng, wuff, ...)
+          add_library(love3p STATIC ${LOVE_3P_SRC})
+          target_include_directories(love3p PRIVATE ${LOVE_INCLUDES} "${LOVE_DIR}/src/libraries/enet/libenet/include")
+          target_compile_definitions(love3p PRIVATE ${LOVE_DEFS} PHYSFS_NO_CDROM_SUPPORT)
+          target_link_libraries(love3p PUBLIC lua51)
+          target_compile_options(love3p PRIVATE ${LIB_COMMON} ${CXXSTD})
+
+          add_library(lovecore STATIC ${LOVE_CORE_SRC})
+          target_include_directories(lovecore PUBLIC ${LOVE_INCLUDES})
+          target_compile_definitions(lovecore PUBLIC ${LOVE_DEFS})
+          target_link_libraries(lovecore PUBLIC love3p lua51 ft ogg vorbis theoradec modplug SDL2-static)
+          target_compile_options(lovecore PRIVATE -w ${LOVE_OPT} -fno-strict-aliasing ${CXXSTD})
+          set_source_files_properties("${LOVE_DIR}/src/common/ios.mm" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+          add_executable(love "${LOVE_DIR}/src/love.cpp" "${IOS_DIR}/src/ios_support.m")
+          # love.cpp's main() has to become SDL_main (SDL2main supplies the UIApplicationMain entry point)
+          set_source_files_properties("${LOVE_DIR}/src/love.cpp" PROPERTIES COMPILE_OPTIONS "-include;SDL_main.h")
+          target_compile_options(love PRIVATE -w ${LOVE_OPT} ${CXXSTD})
+          target_link_libraries(love PRIVATE lovecore SDL2main
+            "-framework UIKit" "-framework Foundation" "-framework OpenGLES" "-framework QuartzCore"
+            "-framework CoreGraphics" "-framework AudioToolbox" "-framework CoreAudio" "-framework CoreMotion"
+            "-framework CoreFoundation" "-framework AVFoundation" "-framework CoreVideo" "-framework CoreMedia"
+            "-framework OpenAL" "-weak_framework GameController" -lz -lc++
+            "-Wl,-dead_strip" "-Wl,-map,${CMAKE_BINARY_DIR}/love.map")
+          EOF_LOVE_0
+          cat > ios-legacy/cmake/ios-armv7-toolchain.cmake <<'EOF_LOVE_1'
+          # Toolchain: iOS armv7 (min iOS 6.0, runs on iOS 7) cross-compiled from Linux.
+          # Needs: L1ghtmann LLVM iOS toolchain (Theos) + iPhoneOS 9.3 SDK.
+          #   IOS_TOOLCHAIN_BIN  = <theos>/toolchain/linux/iphone/bin   (or set THEOS)
+          #   IOS_SDK            = <theos>/sdks/iPhoneOS9.3.sdk          (or set THEOS)
+          # CMake's own iOS platform module needs an Apple SDK name (fails on Linux): use Darwin and flag IOS ourselves.
+          set(CMAKE_SYSTEM_NAME Darwin)
+          set(IOS TRUE)
+          set(CMAKE_SYSTEM_PROCESSOR armv7)
+          set(CMAKE_OSX_ARCHITECTURES armv7 CACHE STRING "" FORCE)
+
+          if(NOT IOS_TOOLCHAIN_BIN)
+            if(DEFINED ENV{IOS_TOOLCHAIN_BIN})
+              set(IOS_TOOLCHAIN_BIN $ENV{IOS_TOOLCHAIN_BIN})
+            elseif(DEFINED ENV{THEOS})
+              set(IOS_TOOLCHAIN_BIN $ENV{THEOS}/toolchain/linux/iphone/bin)
+            endif()
+          endif()
+          if(NOT IOS_SDK)
+            if(DEFINED ENV{IOS_SDK})
+              set(IOS_SDK $ENV{IOS_SDK})
+            elseif(DEFINED ENV{THEOS})
+              set(IOS_SDK $ENV{THEOS}/sdks/iPhoneOS9.3.sdk)
+            endif()
+          endif()
+          if(NOT IOS_TOOLCHAIN_BIN OR NOT IOS_SDK)
+            message(FATAL_ERROR "Set THEOS, or IOS_TOOLCHAIN_BIN and IOS_SDK")
+          endif()
+          set(IOS_MIN 6.0)
+
+          set(CMAKE_SYSROOT ${IOS_SDK})
+          set(CMAKE_OSX_SYSROOT ${IOS_SDK} CACHE PATH "" FORCE)
+          set(CMAKE_C_COMPILER   ${IOS_TOOLCHAIN_BIN}/clang)
+          set(CMAKE_CXX_COMPILER ${IOS_TOOLCHAIN_BIN}/clang++)
+          set(CMAKE_OBJC_COMPILER   ${IOS_TOOLCHAIN_BIN}/clang)
+          set(CMAKE_OBJCXX_COMPILER ${IOS_TOOLCHAIN_BIN}/clang++)
+          foreach(L C CXX OBJC OBJCXX)
+            set(CMAKE_${L}_COMPILER_WORKS TRUE)
+            set(CMAKE_${L}_COMPILER_TARGET armv7-apple-ios${IOS_MIN})
+          endforeach()
+          find_program(IOS_AR     NAMES llvm-ar ar         HINTS ${IOS_TOOLCHAIN_BIN} NO_DEFAULT_PATH)
+          find_program(IOS_RANLIB NAMES llvm-ranlib ranlib HINTS ${IOS_TOOLCHAIN_BIN} NO_DEFAULT_PATH)
+          find_program(IOS_AR     NAMES llvm-ar ar)
+          find_program(IOS_RANLIB NAMES llvm-ranlib ranlib)
+          set(CMAKE_AR ${IOS_AR} CACHE FILEPATH "" FORCE)
+          set(CMAKE_RANLIB ${IOS_RANLIB} CACHE FILEPATH "" FORCE)
+
+          # Optional: ld64 (cctools-port / ld64.lld) if clang can't find the linker itself.
+          if(DEFINED ENV{IOS_LD})
+            set(_ld "-fuse-ld=$ENV{IOS_LD}")
+          endif()
+
+          # 9.3 SDK module maps confuse modern clang.
+          set(_common "-arch armv7 -miphoneos-version-min=${IOS_MIN} -isysroot ${IOS_SDK} -fno-modules -fno-implicit-modules -fno-implicit-module-maps -Wno-deprecated-declarations -Wno-error")
+          set(CMAKE_C_FLAGS_INIT   "${_common}")
+          # Toolchain's libc++ headers lack __config_site; use the SDK's own libc++ headers if it ships them.
+          set(_cxxinc "")
+          if(EXISTS ${IOS_SDK}/usr/include/c++/v1)
+            set(_cxxinc "-nostdinc++ -isystem ${IOS_SDK}/usr/include/c++/v1")
+          endif()
+          set(CMAKE_CXX_FLAGS_INIT "${_common} -stdlib=libc++ ${_cxxinc}")
+          set(CMAKE_OBJC_FLAGS_INIT   "${_common}")
+          set(CMAKE_OBJCXX_FLAGS_INIT "${_common} -stdlib=libc++ ${_cxxinc}")
+          set(CMAKE_EXE_LINKER_FLAGS_INIT "-arch armv7 -miphoneos-version-min=${IOS_MIN} -isysroot ${IOS_SDK} -stdlib=libc++ ${_ld}")
+          # Platform/Darwin.cmake forces libtool for static libs (absent on Linux): use plain ar+ranlib via a rules override.
+          set(CMAKE_USER_MAKE_RULES_OVERRIDE ${CMAKE_CURRENT_LIST_DIR}/ios-rules-override.cmake)
+          set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+          set(CMAKE_FIND_ROOT_PATH ${IOS_SDK})
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          EOF_LOVE_1
+          cat > ios-legacy/cmake/ios-rules-override.cmake <<'EOF_LOVE_2'
+          foreach(L C CXX OBJC OBJCXX)
+            set(CMAKE_${L}_CREATE_STATIC_LIBRARY "<CMAKE_AR> qc <TARGET> <LINK_FLAGS> <OBJECTS>" "<CMAKE_RANLIB> <TARGET>")
+          endforeach()
+          EOF_LOVE_2
+          cat > ios-legacy/patches/sdl2-ios7.patch <<'EOF_LOVE_3'
+          diff -ruN a/CMakeLists.txt b/CMakeLists.txt
+          --- a/CMakeLists.txt	2026-11-10 05:41:22.490892773 +0000
+          +++ b/CMakeLists.txt	2026-11-10 05:41:22.495429990 +0000
+          @@ -2095,7 +2095,7 @@
+             # !!! FIXME: we need Carbon for some very old API calls in
+             # !!! FIXME:  src/video/cocoa/SDL_cocoakeyboard.c, but we should figure out
+             # !!! FIXME:  how to dump those.
+          -  if(MACOS)
+          +  if(MACOS AND NOT IOS)
+               set(SDL_FRAMEWORK_COCOA 1)
+               set(SDL_FRAMEWORK_CARBON 1)
+             endif()
+          @@ -2140,8 +2140,9 @@
+             if(SDL_JOYSTICK)
+               file(GLOB MFI_JOYSTICK_SOURCES ${SDL2_SOURCE_DIR}/src/joystick/iphoneos/*.m)
+               if(IOS OR TVOS OR VISIONOS OR WATCHOS)
+          -      file(GLOB JOYSTICK_SOURCES ${SDL2_SOURCE_DIR}/src/joystick/steam/*.c)
+          -      set(SDL_JOYSTICK_MFI 1)
+          +      file(GLOB JOYSTICK_SOURCES ${SDL2_SOURCE_DIR}/src/joystick/steam/*.c ${SDL2_SOURCE_DIR}/src/joystick/dummy/*.c)
+          +      set(SDL_JOYSTICK_DUMMY 1)
+          +      set(MFI_JOYSTICK_SOURCES "")
+                 if(IOS OR VISIONOS OR WATCHOS)
+                   set(SDL_FRAMEWORK_COREMOTION 1)
+                 endif()
+          @@ -2350,7 +2351,7 @@
+             endif()
+             if(SDL_FRAMEWORK_COREMOTION)
+               list(APPEND PKGCONFIG_LDFLAGS "-Wl,-framework,CoreMotion")
+          -    list(APPEND CMAKE_LIBS "$<LINK_LIBRARY:FRAMEWORK,Coremotion>")
+          +    list(APPEND CMAKE_LIBS "$<LINK_LIBRARY:FRAMEWORK,CoreMotion>")
+             endif()
+             if(SDL_FRAMEWORK_FOUNDATION)
+               list(APPEND PKGCONFIG_LDFLAGS "-Wl,-framework,Foundation")
+          diff -ruN a/src/audio/coreaudio/SDL_coreaudio.m b/src/audio/coreaudio/SDL_coreaudio.m
+          --- a/src/audio/coreaudio/SDL_coreaudio.m	2026-11-10 05:41:22.501202592 +0000
+          +++ b/src/audio/coreaudio/SDL_coreaudio.m	2026-11-10 10:46:57.243164976 +0000
+          @@ -418,22 +418,22 @@
+                       options |= 0x4; /* AVAudioSessionCategoryOptionAllowBluetooth; */
+                   }
+                   if (category == AVAudioSessionCategoryPlayAndRecord) {
+          -            options |= AVAudioSessionCategoryOptionAllowBluetoothA2DP |
+          -                       AVAudioSessionCategoryOptionAllowAirPlay;
+          +            options |= 0x20 /* AllowBluetoothA2DP, iOS 10 */ |
+          +                       0x40 /* AllowAirPlay, iOS 10 */;
+                   }
+                   if (category == AVAudioSessionCategoryPlayback ||
+                       category == AVAudioSessionCategoryPlayAndRecord) {
+                       options |= AVAudioSessionCategoryOptionDuckOthers;
+                   }
+           
+          -        if ([session respondsToSelector:@selector(setCategory:mode:options:error:)]) {
+          +        if ([session respondsToSelector:@selector(setCategory:withOptions:error:)]) {
+                       if (![session.category isEqualToString:category] || session.categoryOptions != options) {
+                           /* Stop the current session so we don't interrupt other application audio */
+                           pause_audio_devices();
+                           [session setActive:NO error:nil];
+                           session_active = NO;
+           
+          -                if (![session setCategory:category mode:mode options:options error:&err]) {
+          +                if (![session setCategory:category withOptions:options error:&err] /* mode variant is iOS 10+ */) {
+                               NSString *desc = err.description;
+                               SDL_SetError("Could not set Audio Session category: %s", desc.UTF8String);
+                               return NO;
+          diff -ruN a/src/joystick/SDL_joystick.c b/src/joystick/SDL_joystick.c
+          --- a/src/joystick/SDL_joystick.c	2026-11-10 05:41:22.274892760 +0000
+          +++ b/src/joystick/SDL_joystick.c	2026-11-10 05:41:22.338892764 +0000
+          @@ -73,9 +73,6 @@
+           #ifdef SDL_JOYSTICK_IOKIT
+               &SDL_DARWIN_JoystickDriver,
+           #endif
+          -#if (defined(__MACOSX__) || defined(__IPHONEOS__) || defined(__TVOS__)) && !defined(SDL_JOYSTICK_DISABLED)
+          -    &SDL_IOS_JoystickDriver,
+          -#endif
+           #ifdef SDL_JOYSTICK_ANDROID
+               &SDL_ANDROID_JoystickDriver,
+           #endif
+          @@ -3594,3 +3591,6 @@
+           }
+           
+           /* vi: set ts=4 sw=4 expandtab: */
+          +
+          +/* iOS build without the MFi driver: satisfy SDL_uikitview.m */
+          +int SDL_AppleTVRemoteOpenedAsJoystick = 0;
+          diff -ruN a/src/misc/ios/SDL_sysurl.m b/src/misc/ios/SDL_sysurl.m
+          --- a/src/misc/ios/SDL_sysurl.m	2026-11-10 05:41:21.898892738 +0000
+          +++ b/src/misc/ios/SDL_sysurl.m	2026-11-10 05:41:22.122892751 +0000
+          @@ -32,7 +32,7 @@
+                       return SDL_SetError("No handler registered for this type of URL");
+                   }
+                   if (@available(iOS 10.0, tvOS 10.0, *)) {
+          -            [[UIApplication sharedApplication] openURL:nsurl options:@{} completionHandler:^(BOOL success) {}];
+          +            [[UIApplication sharedApplication] openURL:nsurl];
+                   } else {
+                       #ifndef SDL_PLATFORM_VISIONOS   /* Fallback is never available in any version of VisionOS (but correct API always is). */
+                       [[UIApplication sharedApplication] openURL:nsurl];
+          diff -ruN a/src/video/uikit/SDL_uikitappdelegate.m b/src/video/uikit/SDL_uikitappdelegate.m
+          --- a/src/video/uikit/SDL_uikitappdelegate.m	2026-11-10 05:41:22.144030880 +0000
+          +++ b/src/video/uikit/SDL_uikitappdelegate.m	2026-11-10 05:41:22.146343310 +0000
+          @@ -34,7 +34,6 @@
+           #include "../../events/SDL_events_c.h"
+           
+           #if !TARGET_OS_TV
+          -#include <AvailabilityVersions.h>
+           
+           # ifndef __IPHONE_13_0
+           # define __IPHONE_13_0 130000
+          diff -ruN a/src/video/uikit/SDL_uikitmodes.m b/src/video/uikit/SDL_uikitmodes.m
+          --- a/src/video/uikit/SDL_uikitmodes.m	2026-11-10 05:41:22.163866508 +0000
+          +++ b/src/video/uikit/SDL_uikitmodes.m	2026-11-10 05:41:22.165778314 +0000
+          @@ -153,7 +153,7 @@
+                        * Estimate the DPI based on the screen scale multiplied by the base DPI for the device
+                        * type (e.g. based on iPhone 1 and iPad 1)
+                        */
+          -            float scale = (float)screen.nativeScale;
+          +            float scale = (float)([screen respondsToSelector:@selector(nativeScale)] ? screen.nativeScale : screen.scale); /* iOS 7: nativeScale is iOS 8+ */
+                       float defaultDPI;
+                       if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+                           defaultDPI = 132.0f;
+          diff -ruN a/src/video/uikit/SDL_uikitviewcontroller.m b/src/video/uikit/SDL_uikitviewcontroller.m
+          --- a/src/video/uikit/SDL_uikitviewcontroller.m	2026-11-10 05:41:22.150892753 +0000
+          +++ b/src/video/uikit/SDL_uikitviewcontroller.m	2026-11-10 05:41:22.155932339 +0000
+          @@ -56,8 +56,8 @@
+           #pragma clang diagnostic push
+           #pragma clang diagnostic ignored "-Wunguarded-availability-new"
+                   if ([viewcontroller respondsToSelector:@selector(setNeedsUpdateOfHomeIndicatorAutoHidden)]) {
+          -            [viewcontroller setNeedsUpdateOfHomeIndicatorAutoHidden];
+          -            [viewcontroller setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+          +            [viewcontroller performSelector:@selector(setNeedsUpdateOfHomeIndicatorAutoHidden)];
+          +            [viewcontroller performSelector:@selector(setNeedsUpdateOfScreenEdgesDeferringSystemGestures)];
+                   }
+           #pragma clang diagnostic pop
+               }
+          @@ -123,6 +123,7 @@
+                    * To enable this on phones, you should add the following line to Info.plist:
+                    * <key>CADisableMinimumFrameDurationOnPhone</key> <true/>
+                    */
+          +#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
+                   if (@available(iOS 15.0, tvOS 15.0, *)) {
+                       SDL_DisplayMode mode;
+                       if (SDL_GetDesktopDisplayMode(0, &mode) == 0 && mode.refresh_rate > 60.0f) {
+          @@ -132,6 +133,7 @@
+                           [displayLink addToRunLoop:NSRunLoop.currentRunLoop forMode:NSDefaultRunLoopMode];
+                       }
+                   }
+          +#endif
+               }
+               return self;
+           }
+          diff -ruN a/src/video/uikit/SDL_uikitwindow.m b/src/video/uikit/SDL_uikitwindow.m
+          --- a/src/video/uikit/SDL_uikitwindow.m	2026-11-10 05:41:22.130892752 +0000
+          +++ b/src/video/uikit/SDL_uikitwindow.m	2026-11-10 05:41:22.136189322 +0000
+          @@ -367,7 +367,7 @@
+               CGFloat scale = 1.0;
+           
+               if (window->flags & SDL_WINDOW_ALLOW_HIGHDPI) {
+          -        scale = windata.uiwindow.screen.nativeScale;
+          +        scale = [windata.uiwindow.screen respondsToSelector:@selector(nativeScale)] ? windata.uiwindow.screen.nativeScale : windata.uiwindow.screen.scale; /* iOS 7 */
+               }
+           
+               /* Integer truncation of fractional values matches SDL_uikitmetalview and
+          EOF_LOVE_3
+          cat > ios-legacy/src/ios_support.m <<'EOF_LOVE_4'
+          /* ios_support.m - compiler-rt stubs for the bare cross toolchain.
+           * ___isPlatformVersionAtLeast / ___isOSVersionAtLeast are emitted for @available() in SDL's UIKit backend and in
+           * LOVE's ios.mm; the toolchain has no compiler-rt archive. Answer from the running OS version (iOS 7 -> "no" for 8+). */
+          #import <UIKit/UIKit.h>
+          #import <Foundation/Foundation.h>
+          #include <stdint.h>
+
+          static int32_t cmp_os(int32_t major, int32_t minor, int32_t subminor)
+          {
+              NSString *sysVersion = [[UIDevice currentDevice] systemVersion];
+              NSArray *parts = [sysVersion componentsSeparatedByString:@"."];
+              int32_t rM = parts.count > 0 ? [parts[0] intValue] : 0;
+              int32_t rm = parts.count > 1 ? [parts[1] intValue] : 0;
+              int32_t rs = parts.count > 2 ? [parts[2] intValue] : 0;
+              if (rM != major) return rM > major;
+              if (rm != minor) return rm > minor;
+              return rs >= subminor;
+          }
+
+          int32_t __isPlatformVersionAtLeast(int32_t platform, int32_t major, int32_t minor, int32_t subminor)
+          {
+              (void)platform;
+              return cmp_os(major, minor, subminor);
+          }
+
+          int32_t __isOSVersionAtLeast(int32_t major, int32_t minor, int32_t subminor)
+          {
+              return cmp_os(major, minor, subminor);
+          }
+          EOF_LOVE_4
+          cat > ios-legacy/resources/Info.plist <<'EOF_LOVE_5'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleDevelopmentRegion</key><string>en</string>
+          	<key>CFBundleExecutable</key><string>love</string>
+          	<key>CFBundleIdentifier</key><string>org.love2d.love.armv7</string>
+          	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+          	<key>CFBundleName</key><string>LOVE</string>
+          	<key>CFBundleDisplayName</key><string>LÖVE</string>
+          	<key>CFBundlePackageType</key><string>APPL</string>
+          	<key>CFBundleShortVersionString</key><string>11.5</string>
+          	<key>CFBundleVersion</key><string>11.5.0</string>
+          	<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+          	<key>MinimumOSVersion</key><string>6.0</string>
+          	<key>LSRequiresIPhoneOS</key><true/>
+          	<key>UIRequiredDeviceCapabilities</key><array><string>armv7</string><string>opengles-2</string></array>
+          	<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+          	<key>CFBundleIconFiles</key><array><string>Icon-60@2x.png</string><string>Icon-76.png</string><string>Icon-76@2x.png</string></array>
+          	<key>UIPrerenderedIcon</key><true/>
+          	<key>UISupportedInterfaceOrientations</key>
+          	<array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+          	<key>UISupportedInterfaceOrientations~ipad</key>
+          	<array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+          	<key>UIStatusBarHidden</key><true/>
+          	<key>UIViewControllerBasedStatusBarAppearance</key><false/>
+          	<key>UIFileSharingEnabled</key><true/>
+          </dict>
+          </plist>
+          EOF_LOVE_5
+          cat > ios-legacy/resources/entitlements.plist <<'EOF_LOVE_6'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>get-task-allow</key>
+          	<true/>
+          </dict>
+          </plist>
+          EOF_LOVE_6
+          cat > ios-legacy/scripts/fetch_deps.sh <<'EOF_LOVE_7'
+          #!/usr/bin/env bash
+          # Fetches LOVE 11.5 and its dependencies into ios-legacy/third_party and patches them for iOS 6/7 + SDK 9.3.
+          set -euo pipefail
+          R="$(cd "$(dirname "$0")/.." && pwd)"
+          T="$R/third_party"
+          mkdir -p "$T"
+          clone() { # name url tag
+            local name="$1"
+            rm -rf "${T:?}/${name:?}"
+            git clone -q --depth 1 --branch "$3" "$2" "$T/$name"
+            echo "fetched $name $3"
+          }
+          clone love     https://github.com/love2d/love           11.5
+          clone SDL      https://github.com/libsdl-org/SDL        release-2.32.10
+          clone ogg      https://github.com/xiph/ogg              v1.3.5
+          clone vorbis   https://github.com/xiph/vorbis           v1.3.7
+          clone theora   https://github.com/xiph/theora           v1.1.1
+          clone modplug  https://github.com/Konstanty/libmodplug  v0.8.9.2
+          clone freetype https://github.com/freetype/freetype     VER-2-13-2
+
+          # Lua 5.1: official 5.1.5 tarball; fall back to the upstream git mirror (v5.1.1, files at the repo root) if lua.org
+          # is unreachable.
+          rm -rf "${T:?}/lua" "${T:?}/lua-5.1.5"
+          if curl -fsSL --retry 3 https://www.lua.org/ftp/lua-5.1.5.tar.gz -o "$T/lua.tar.gz" && tar -xzf "$T/lua.tar.gz" -C "$T"; then
+            mv "$T/lua-5.1.5" "$T/lua"
+            echo "fetched lua 5.1.5"
+          else
+            echo "lua.org not reachable, using github.com/lua/lua v5.1.1"
+            rm -rf "${T:?}/lua-5.1.5"
+            git clone -q --depth 1 --branch v5.1.1 https://github.com/lua/lua "$T/lua_git"
+            mkdir -p "$T/lua"
+            mv "$T/lua_git" "$T/lua/src"
+          fi
+
+          patch -d "$T/SDL" -p1 < "$R/patches/sdl2-ios7.patch"
+          python3 -I "$R/scripts/patch_deps.py" "$T"
+          EOF_LOVE_7
+          cat > ios-legacy/scripts/patch_deps.py <<'EOF_LOVE_8'
+          #!/usr/bin/env python3
+          """Source patches for the iOS 6/7 + SDK 9.3 build. usage: patch_deps.py <third_party dir>"""
+          import os, sys
+          t = sys.argv[1]
+
+          def sub(path, old, new, count=1):
+              p = os.path.join(t, path)
+              s = open(p, encoding="utf-8", errors="surrogateescape").read()
+              if old not in s:
+                  sys.exit("patch failed: %r not found in %s" % (old, path))
+              open(p, "w", encoding="utf-8", errors="surrogateescape").write(s.replace(old, new, count))
+
+          # system() is marked unavailable in the iOS SDK: os.execute() just reports failure.
+          sub("lua/src/loslib.c", "system(luaL_optstring(L, 1, NULL))", "((void)luaL_optstring(L, 1, NULL), -1)")
+          print("patched deps for iOS 6/7")
+          EOF_LOVE_8
+          cat > ios-legacy/scripts/gen_sources.py <<'EOF_LOVE_9'
+          #!/usr/bin/env python3
+          """Reads the source lists of LOVE 11.5's own CMakeLists.txt and writes a CMake file with the ones that belong in an
+          iOS build: LOVE_CORE_SRC (src/common + src/modules) and LOVE_3P_SRC (src/libraries).
+          usage: gen_sources.py <love-dir> <out.cmake>"""
+          import os, re, sys
+
+          love, out = sys.argv[1], sys.argv[2]
+          text = open(os.path.join(love, "CMakeLists.txt"), encoding="utf-8").read()
+          toks = re.findall(r"^[ \t]*(src/[^\s)#]+\.(?:cpp|c|mm|m))[ \t]*$", text, re.M)
+
+          SKIP = (
+              "src/common/macosx.mm",                      # replaced by ios.mm
+              "src/modules/audio/null/",                   # OpenAL backend is used
+              "/Windows/", "/win32.c", "/wsocket.c", "physfs_platform_windows.c", "physfs_platform_winrt.cpp",
+              "src/common/android.cpp", "src/common/windows.", "src/common/linux.",
+          )
+          core, tp = [], []
+          seen = set()
+          for t in toks:
+              if t in seen or any(s in t for s in SKIP):
+                  continue
+              seen.add(t)
+              if not os.path.isfile(os.path.join(love, t)):
+                  print("warning: listed but missing:", t, file=sys.stderr)
+                  continue
+              (tp if t.startswith("src/libraries/") else core).append(t)
+          core.append("src/common/ios.mm")
+
+          def block(name, items):
+              return "set(%s\n%s\n)\n" % (name, "\n".join('  "${LOVE_DIR}/%s"' % i for i in items))
+
+          with open(out, "w", encoding="utf-8") as f:
+              f.write(block("LOVE_CORE_SRC", core))
+              f.write(block("LOVE_3P_SRC", tp))
+          print("love sources: %d core, %d third-party" % (len(core), len(tp)))
+          EOF_LOVE_9
+          cat > ios-legacy/scripts/gen_ftmodule.py <<'EOF_LOVE_10'
+          #!/usr/bin/env python3
+          """Derives a FreeType module list (ftmodule.h) from the stock one, without the drivers that are not compiled in
+          (BDF, PCF, SDF, SVG). usage: gen_ftmodule.py <freetype-dir> <out.h>"""
+          import os, re, sys
+          ft, out = sys.argv[1], sys.argv[2]
+          src = open(os.path.join(ft, "include/freetype/config/ftmodule.h"), encoding="utf-8").read().splitlines()
+          keep = [l for l in src if not re.search(r"FT_USE_MODULE\(.*(bdf|pcf|sdf|svg)", l, re.I)]
+          os.makedirs(os.path.dirname(out), exist_ok=True)
+          open(out, "w", encoding="utf-8").write("\n".join(keep) + "\n")
+          print("ftmodule: %d -> %d lines" % (len(src), len(keep)))
+          EOF_LOVE_10
+          cat > ios-legacy/scripts/gen_resources.py <<'EOF_LOVE_11'
+          #!/usr/bin/env python3
+          """Writes placeholder app icons (plain PNG, no dependencies). usage: gen_resources.py <resources dir>"""
+          import os, struct, sys, zlib
+
+          def png(path, size):
+              rows = []
+              c = size / 2.0
+              for y in range(size):
+                  row = bytearray([0])
+                  for x in range(size):
+                      d = abs(x - c) + abs(y - c)
+                      row += bytes((255, 255, 255) if d < size * 0.28 else (232, 77, 140))
+                  rows.append(bytes(row))
+              raw = b"".join(rows)
+
+              def chunk(t, d):
+                  return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+
+              data = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+                      + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+              open(path, "wb").write(data)
+
+          out = sys.argv[1]
+          os.makedirs(out, exist_ok=True)
+          for name, size in (("Icon-60@2x.png", 120), ("Icon-76.png", 76), ("Icon-76@2x.png", 152)):
+              png(os.path.join(out, name), size)
+          print("icons written to", out)
+          EOF_LOVE_11
+          cat > ios-legacy/scripts/package_ios.sh <<'EOF_LOVE_12'
+          #!/usr/bin/env bash
+          # Usage: package_ios.sh <build-dir> [out-dir] [game.love]
+          # -> <out>/LOVE.ipa (ldid fake-signed; for jailbroken / sideloaded iOS 6+ armv7 devices).
+          #    Without a game inside, the app lists the *.love files from its Documents folder (iTunes file sharing, or
+          #    /var/mobile/Documents on a jailbroken device) and has a "No-game screen" entry.
+          set -euo pipefail
+          B="${1:?build dir}"; shift
+          OUT="$B/out"
+          if [ $# -gt 0 ]; then OUT="$1"; shift; fi
+          GAME="${1:-}"
+          R="$(cd "$(dirname "$0")/.." && pwd)"
+          BIN="$B/love"; [ -f "$BIN" ] || { echo "no $BIN"; exit 1; }
+          rm -rf "${OUT:?}/Payload"; APP="$OUT/Payload/LOVE.app"; mkdir -p "$APP"
+          cp "$BIN" "$APP/love"
+          cp "$R/resources/Info.plist" "$APP/"
+          find "$R/resources" -maxdepth 1 -name '*.png' -exec cp {} "$APP/" \;
+          if [ -n "$GAME" ] && [ -f "$GAME" ]; then cp "$GAME" "$APP/game.love"; echo "bundled game: $GAME"; fi
+          LDID="${LDID:-$(command -v ldid || ls ${THEOS:-/nonexistent}/toolchain/linux/iphone/bin/ldid 2>/dev/null || true)}"
+          if [ -n "$LDID" ]; then "$LDID" -S"$R/resources/entitlements.plist" "$APP/love"; else echo "warning: ldid not found, binary unsigned"; fi
+          (cd "$OUT" && rm -f LOVE.ipa && zip -qr LOVE.ipa Payload)
+          echo "built $OUT/LOVE.ipa"
+          EOF_LOVE_12
+          cat > ios-legacy/scripts/check_libcxx.py <<'EOF_LOVE_13'
+          #!/usr/bin/env python3
+          """Diagnostic: which C++ library symbols does the binary import that the SDK's libc++ stub (usr/lib/libc++.tbd) does
+          NOT export? Those would fail to bind (or abort at launch) on the device when the toolchain's newer libc++ headers
+          were used. Never fails the build; prints a report.
+          usage: check_libcxx.py <llvm-nm> <binary> <sdk dir>"""
+          import os, re, subprocess, sys
+
+          nm, binary, sdk = sys.argv[1:4]
+          tbd = os.path.join(sdk, "usr/lib/libc++.tbd")
+          if not os.path.isfile(tbd):
+              print("no", tbd, "- skipping")
+              sys.exit(0)
+          exports = set(re.findall(r"[\s,\[]'?(_[_A-Za-z0-9$.]+)'?(?=[\s,\]])", open(tbd, encoding="utf-8", errors="replace").read()))
+          undef = subprocess.run([nm, "-u", binary], capture_output=True, text=True).stdout.split()
+          undef = [u for u in undef if u.startswith("__ZNSt3__1") or u.startswith("__ZNKSt3__1") or u.startswith("__ZSt")]
+          missing = sorted(u for u in undef if u not in exports)
+          print("libc++ imports: %d, not exported by the SDK's libc++.tbd: %d" % (len(undef), len(missing)))
+          for m in missing[:80]:
+              print("  MISSING", m)
+          if missing:
+              print("::warning::%d libc++ symbols are not in the SDK's libc++ (see log); the app may fail to launch on the device" % len(missing))
+          EOF_LOVE_13
+          chmod +x ios-legacy/scripts/*.sh ios-legacy/scripts/*.py
+          python3 -I ios-legacy/scripts/gen_resources.py ios-legacy/resources
+
+      - name: Theos + toolchain + iPhoneOS 9.3 SDK
+        run: |
+          set -euo pipefail
+          export THEOS="$GITHUB_WORKSPACE/theos"
+          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/toolchain/linux/iphone" "$THEOS/sdks"
+          curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/download/main-update_3-eabca92/iOSToolchain-x86_64.tar.xz" -o /tmp/tc.tar.xz
+          tar -xf /tmp/tc.tar.xz -C "$THEOS/toolchain"
+          curl -fsSL -o /tmp/sdk.tbz2 "https://raw.githubusercontent.com/Sn0wCooder/theos-sdks/master/iPhoneOS9.3.sdk.tbz2"
+          tar -xjf /tmp/sdk.tbz2 -C "$THEOS/sdks"
+          SDK="$THEOS/sdks/iPhoneOS9.3.sdk"
+          for fw in "$SDK"/System/Library/Frameworks/*.framework; do
+            [ -f "$fw/module.map" ] && { mkdir -p "$fw/Modules"; mv "$fw/module.map" "$fw/Modules/module.modulemap"; }
+          done
+          find "$SDK/usr/include" -name module.map | while read -r m; do mv "$m" "$(dirname "$m")/module.modulemap"; done
+          TB="$THEOS/toolchain/linux/iphone/bin"
+          [ -e "$TB/aarch64-apple-darwin14-ranlib" ] || ln -sf "$TB/llvm-ranlib" "$TB/aarch64-apple-darwin14-ranlib" 2>/dev/null || true
+          # toolchain libc++ 19 headers need a __config_site (the SDK 9.3 tarball has no libc++ headers)
+          CS="$TB/../include/c++/v1/__config_site"
+          if [ -d "$SDK/usr/include/c++/v1" ]; then echo "SDK libc++ headers: ok"
+          elif [ ! -f "$CS" ]; then
+            FOUND="$(find "$THEOS/toolchain" -name '__config_site' 2>/dev/null | head -n1)"
+            if [ -n "$FOUND" ]; then cp "$FOUND" "$CS"; else
+              cat > "$CS" <<'EOF_CS'
+          #ifndef _LIBCPP_CONFIG_SITE
+          #define _LIBCPP_CONFIG_SITE
+          #define _LIBCPP_ABI_VERSION 1
+          #define _LIBCPP_ABI_NAMESPACE __1
+          #define _LIBCPP_HAS_THREAD_API_PTHREAD 1
+          #define _LIBCPP_HARDENING_MODE_DEFAULT _LIBCPP_HARDENING_MODE_NONE
+          #define _LIBCPP_PSTL_BACKEND_SERIAL 1
+          #endif
+          EOF_CS
+            fi
+          fi
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+      - name: Fetch + patch LOVE 11.5 and dependencies
+        run: ios-legacy/scripts/fetch_deps.sh
+      - name: Configure
+        run: |
+          set -o pipefail
+          cmake -S "$GITHUB_WORKSPACE/ios-legacy" -B "$GITHUB_WORKSPACE/build" -G Ninja -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/ios-legacy/cmake/ios-armv7-toolchain.cmake" \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DLOVE_OPT="${{ inputs.opt }}" 2>&1 | tee build-configure.log || {
+            tail -n 120 build/CMakeFiles/CMakeError.log || true; exit 1; }
+      - name: Build
+        run: |
+          set -o pipefail
+          cmake --build build -j"$(nproc)" -- -k 0 2>&1 | tee build-make.log
+          test -f build/love
+          cp build/love.map build-link-map.log 2>/dev/null || true
+      - name: Verify Mach-O is armv7
+        run: |
+          file build/love || true
+          "$THEOS"/toolchain/linux/iphone/bin/*otool* -hv build/love | head || true
+          "$THEOS"/toolchain/linux/iphone/bin/*otool* -l build/love | grep -A3 -E 'LC_VERSION_MIN|minos' || true
+      - name: Check libc++ symbols against the SDK (diagnostic)
+        run: |
+          NM="$(ls "$THEOS"/toolchain/linux/iphone/bin/*llvm-nm | head -n1 || true)"
+          [ -n "$NM" ] || NM="$(command -v llvm-nm || command -v nm)"
+          python3 -I ios-legacy/scripts/check_libcxx.py "$NM" build/love "$THEOS/sdks/iPhoneOS9.3.sdk" 2>&1 | tee build-libcxx.log || true
+      - name: Optional game
+        run: |
+          if [ -n "${{ inputs.game_url }}" ]; then curl -fsSL "${{ inputs.game_url }}" -o game.love && ls -l game.love; fi
+      - name: Package IPA
+        run: |
+          G=""; [ -f game.love ] && G="$GITHUB_WORKSPACE/game.love"
+          ios-legacy/scripts/package_ios.sh build build/out "$G"
+      - uses: actions/upload-artifact@v4
+        with: { name: LOVE-armv7-iOS7-ipa, path: build/out/LOVE.ipa, if-no-files-found: error }
+      - name: Package .deb (jailbreak)
+        run: |
+          set -euo pipefail
+          D=build/out/deb; rm -rf "$D"; mkdir -p "$D/DEBIAN" "$D/Applications"
+          cp -a build/out/Payload/LOVE.app "$D/Applications/"
+          chmod 755 "$D/Applications/LOVE.app/love"
+          printf 'Package: org.love2d.love.armv7\nName: LOVE (armv7)\nVersion: 11.5.0\nArchitecture: iphoneos-arm\nDescription: LOVE 11.5 for iOS 6+ armv7\nMaintainer: love-port\nSection: Games\nDepends: firmware (>= 6.0)\n' > "$D/DEBIAN/control"
+          printf '#!/bin/sh\n(uicache -p /Applications/LOVE.app || uicache) >/dev/null 2>&1 || true\nexit 0\n' > "$D/DEBIAN/postinst"
+          chmod 755 "$D/DEBIAN/postinst"
+          dpkg-deb --root-owner-group -Zgzip -b "$D" build/out/LOVE_11.5.0_iphoneos-arm.deb
+      - uses: actions/upload-artifact@v4
+        with: { name: LOVE-armv7-iOS7-deb, path: build/out/LOVE_11.5.0_iphoneos-arm.deb, if-no-files-found: error }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: build-logs, path: "build-*.log", if-no-files-found: ignore }
