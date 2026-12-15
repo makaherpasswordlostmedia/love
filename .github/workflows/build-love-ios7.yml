@@ -542,6 +542,9 @@ jobs:
 
           # system() is marked unavailable in the iOS SDK: os.execute() just reports failure.
           sub("lua/src/loslib.c", "system(luaL_optstring(L, 1, NULL))", "((void)luaL_optstring(L, 1, NULL), -1)")
+          # safeAreaInsets is not declared in the 9.3 SDK (code is behind @available(iOS 11), so only compile-time matters).
+          sub("love/src/common/ios.mm", "UIEdgeInsets insets = view.safeAreaInsets;",
+              'UIEdgeInsets insets = [[view valueForKey:@"safeAreaInsets"] UIEdgeInsetsValue];')
           print("patched deps for iOS 6/7")
           EOF_LOVE_8
           cat > ios-legacy/scripts/gen_sources.py <<'EOF_LOVE_9'
