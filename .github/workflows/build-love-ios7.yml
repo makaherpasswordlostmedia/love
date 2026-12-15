@@ -132,7 +132,7 @@ jobs:
           set(FT_SRC
             base/ftbase base/ftbbox base/ftbitmap base/ftdebug base/ftfstype base/ftgasp base/ftglyph base/ftinit base/ftlcdfil
             base/ftmm base/ftpatent base/ftstroke base/ftsynth base/ftsystem base/fttype1 base/ftwinfnt base/ftcid base/ftgxval
-            base/ftotval base/ftpfr
+            base/ftotval base/ftpfr gzip/ftgzip
             autofit/autofit cff/cff cid/type1cid pfr/pfr psaux/psaux pshinter/pshinter psnames/psmodule raster/raster sfnt/sfnt
             smooth/smooth truetype/truetype type1/type1 type42/type42 winfonts/winfnt)
           list(TRANSFORM FT_SRC PREPEND "${FT_DIR}/src/")
@@ -240,9 +240,12 @@ jobs:
           if(EXISTS ${IOS_SDK}/usr/include/c++/v1)
             set(_cxxinc "-nostdinc++ -isystem ${IOS_SDK}/usr/include/c++/v1")
           endif()
-          set(CMAKE_CXX_FLAGS_INIT "${_common} -stdlib=libc++ ${_cxxinc}")
+          # The toolchain's libc++ headers are much newer than the iOS 6-9 dylib: without this they expect extern-template
+          # symbols (stringstream vtables/VTT, stringbuf::str, ...) that the old libc++ does not export.
+          set(_cxxdef "-D_LIBCPP_DISABLE_EXTERN_TEMPLATE")
+          set(CMAKE_CXX_FLAGS_INIT "${_common} -stdlib=libc++ ${_cxxinc} ${_cxxdef}")
           set(CMAKE_OBJC_FLAGS_INIT   "${_common}")
-          set(CMAKE_OBJCXX_FLAGS_INIT "${_common} -stdlib=libc++ ${_cxxinc}")
+          set(CMAKE_OBJCXX_FLAGS_INIT "${_common} -stdlib=libc++ ${_cxxinc} ${_cxxdef}")
           set(CMAKE_EXE_LINKER_FLAGS_INIT "-arch armv7 -miphoneos-version-min=${IOS_MIN} -isysroot ${IOS_SDK} -stdlib=libc++ ${_ld}")
           # Platform/Darwin.cmake forces libtool for static libs (absent on Linux): use plain ar+ranlib via a rules override.
           set(CMAKE_USER_MAKE_RULES_OVERRIDE ${CMAKE_CURRENT_LIST_DIR}/ios-rules-override.cmake)
@@ -560,7 +563,6 @@ jobs:
 
           SKIP = (
               "src/common/macosx.mm",                      # replaced by ios.mm
-              "src/modules/audio/null/",                   # OpenAL backend is used
               "/Windows/", "/win32.c", "/wsocket.c", "physfs_platform_windows.c", "physfs_platform_winrt.cpp",
               "src/common/android.cpp", "src/common/windows.", "src/common/linux.",
           )
