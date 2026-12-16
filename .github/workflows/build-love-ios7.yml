@@ -169,7 +169,7 @@ jobs:
           target_compile_options(lovecore PRIVATE -w ${LOVE_OPT} -fno-strict-aliasing ${CXXSTD})
           set_source_files_properties("${LOVE_DIR}/src/common/ios.mm" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
-          add_executable(love "${LOVE_DIR}/src/love.cpp" "${IOS_DIR}/src/ios_support.m")
+          add_executable(love "${LOVE_DIR}/src/love.cpp" "${IOS_DIR}/src/ios_support.m" "${IOS_DIR}/src/libcxx_compat.cpp")
           # love.cpp's main() has to become SDL_main (SDL2main supplies the UIApplicationMain entry point)
           set_source_files_properties("${LOVE_DIR}/src/love.cpp" PROPERTIES COMPILE_OPTIONS "-include;SDL_main.h")
           target_compile_options(love PRIVATE -w ${LOVE_OPT} ${CXXSTD})
@@ -451,7 +451,17 @@ jobs:
               return cmp_os(major, minor, subminor);
           }
           EOF_LOVE_4
-          cat > ios-legacy/resources/Info.plist <<'EOF_LOVE_5'
+          cat > ios-legacy/src/libcxx_compat.cpp <<'EOF_LOVE_5'
+          // libcxx_compat.cpp - the toolchain's libc++ headers (v19) declare the stringstream family as extern templates whose
+          // vtables/VTTs/str() are expected in libc++.dylib; the iOS 6-9 dylib does not export them. They are header-only
+          // templates, so instantiate them here and the executable carries its own copies.
+          #include <sstream>
+          template class std::basic_stringbuf<char>;
+          template class std::basic_stringstream<char>;
+          template class std::basic_istringstream<char>;
+          template class std::basic_ostringstream<char>;
+          EOF_LOVE_5
+          cat > ios-legacy/resources/Info.plist <<'EOF_LOVE_6'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -481,8 +491,8 @@ jobs:
           	<key>UIFileSharingEnabled</key><true/>
           </dict>
           </plist>
-          EOF_LOVE_5
-          cat > ios-legacy/resources/entitlements.plist <<'EOF_LOVE_6'
+          EOF_LOVE_6
+          cat > ios-legacy/resources/entitlements.plist <<'EOF_LOVE_7'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -491,8 +501,8 @@ jobs:
           	<true/>
           </dict>
           </plist>
-          EOF_LOVE_6
-          cat > ios-legacy/scripts/fetch_deps.sh <<'EOF_LOVE_7'
+          EOF_LOVE_7
+          cat > ios-legacy/scripts/fetch_deps.sh <<'EOF_LOVE_8'
           #!/usr/bin/env bash
           # Fetches LOVE 11.5 and its dependencies into ios-legacy/third_party and patches them for iOS 6/7 + SDK 9.3.
           set -euo pipefail
@@ -529,8 +539,8 @@ jobs:
 
           patch -d "$T/SDL" -p1 < "$R/patches/sdl2-ios7.patch"
           python3 -I "$R/scripts/patch_deps.py" "$T"
-          EOF_LOVE_7
-          cat > ios-legacy/scripts/patch_deps.py <<'EOF_LOVE_8'
+          EOF_LOVE_8
+          cat > ios-legacy/scripts/patch_deps.py <<'EOF_LOVE_9'
           #!/usr/bin/env python3
           """Source patches for the iOS 6/7 + SDK 9.3 build. usage: patch_deps.py <third_party dir>"""
           import os, sys
@@ -549,8 +559,8 @@ jobs:
           sub("love/src/common/ios.mm", "UIEdgeInsets insets = view.safeAreaInsets;",
               'UIEdgeInsets insets = [[view valueForKey:@"safeAreaInsets"] UIEdgeInsetsValue];')
           print("patched deps for iOS 6/7")
-          EOF_LOVE_8
-          cat > ios-legacy/scripts/gen_sources.py <<'EOF_LOVE_9'
+          EOF_LOVE_9
+          cat > ios-legacy/scripts/gen_sources.py <<'EOF_LOVE_10'
           #!/usr/bin/env python3
           """Reads the source lists of LOVE 11.5's own CMakeLists.txt and writes a CMake file with the ones that belong in an
           iOS build: LOVE_CORE_SRC (src/common + src/modules) and LOVE_3P_SRC (src/libraries).
@@ -585,8 +595,8 @@ jobs:
               f.write(block("LOVE_CORE_SRC", core))
               f.write(block("LOVE_3P_SRC", tp))
           print("love sources: %d core, %d third-party" % (len(core), len(tp)))
-          EOF_LOVE_9
-          cat > ios-legacy/scripts/gen_ftmodule.py <<'EOF_LOVE_10'
+          EOF_LOVE_10
+          cat > ios-legacy/scripts/gen_ftmodule.py <<'EOF_LOVE_11'
           #!/usr/bin/env python3
           """Derives a FreeType module list (ftmodule.h) from the stock one, without the drivers that are not compiled in
           (BDF, PCF, SDF, SVG). usage: gen_ftmodule.py <freetype-dir> <out.h>"""
@@ -597,8 +607,8 @@ jobs:
           os.makedirs(os.path.dirname(out), exist_ok=True)
           open(out, "w", encoding="utf-8").write("\n".join(keep) + "\n")
           print("ftmodule: %d -> %d lines" % (len(src), len(keep)))
-          EOF_LOVE_10
-          cat > ios-legacy/scripts/gen_resources.py <<'EOF_LOVE_11'
+          EOF_LOVE_11
+          cat > ios-legacy/scripts/gen_resources.py <<'EOF_LOVE_12'
           #!/usr/bin/env python3
           """Writes placeholder app icons (plain PNG, no dependencies). usage: gen_resources.py <resources dir>"""
           import os, struct, sys, zlib
@@ -626,8 +636,8 @@ jobs:
           for name, size in (("Icon-60@2x.png", 120), ("Icon-76.png", 76), ("Icon-76@2x.png", 152)):
               png(os.path.join(out, name), size)
           print("icons written to", out)
-          EOF_LOVE_11
-          cat > ios-legacy/scripts/package_ios.sh <<'EOF_LOVE_12'
+          EOF_LOVE_12
+          cat > ios-legacy/scripts/package_ios.sh <<'EOF_LOVE_13'
           #!/usr/bin/env bash
           # Usage: package_ios.sh <build-dir> [out-dir] [game.love]
           # -> <out>/LOVE.ipa (ldid fake-signed; for jailbroken / sideloaded iOS 6+ armv7 devices).
@@ -649,8 +659,8 @@ jobs:
           if [ -n "$LDID" ]; then "$LDID" -S"$R/resources/entitlements.plist" "$APP/love"; else echo "warning: ldid not found, binary unsigned"; fi
           (cd "$OUT" && rm -f LOVE.ipa && zip -qr LOVE.ipa Payload)
           echo "built $OUT/LOVE.ipa"
-          EOF_LOVE_12
-          cat > ios-legacy/scripts/check_libcxx.py <<'EOF_LOVE_13'
+          EOF_LOVE_13
+          cat > ios-legacy/scripts/check_libcxx.py <<'EOF_LOVE_14'
           #!/usr/bin/env python3
           """Diagnostic: which C++ library symbols does the binary import that the SDK's libc++ stub (usr/lib/libc++.tbd) does
           NOT export? Those would fail to bind (or abort at launch) on the device when the toolchain's newer libc++ headers
@@ -672,7 +682,7 @@ jobs:
               print("  MISSING", m)
           if missing:
               print("::warning::%d libc++ symbols are not in the SDK's libc++ (see log); the app may fail to launch on the device" % len(missing))
-          EOF_LOVE_13
+          EOF_LOVE_14
           chmod +x ios-legacy/scripts/*.sh ios-legacy/scripts/*.py
           python3 -I ios-legacy/scripts/gen_resources.py ios-legacy/resources
 
